@@ -6,24 +6,32 @@
 # Install to scripts, install script
 # Start mod script
 
+# jq 1.7.1, pinned and checked against the SHA-256 that jq publishes for this release
+JQ_URL="https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-amd64"
+JQ_SHA256="5942c9b0934e510ee61eb3e30273f1b3fe2590df93933a93d7c58b81d19c8ff5"
+
 if [[ "${ENABLE_MODS}" == "1" ]]; then
     if ! command -v jq &> /dev/null; then
-        if [ ! -f ./jq ]; then
+        if [ ! -f ./jq ] || ! echo "${JQ_SHA256}  ./jq" | sha256sum -c --status; then
             echo "[Mod Manager] Installing dependencies, please wait.."
-            curl -L -o jq https://github.com/stedolan/jq/releases/download/jq-1.6/jq-linux64
-            chmod +x jq
-            export PATH="$PATH:$(pwd)"
-            echo "[Mod Manager] Install complete, proceeding.."
+            rm -f ./jq
+            if curl -sSfL -o jq "$JQ_URL" && echo "${JQ_SHA256}  ./jq" | sha256sum -c --status; then
+                chmod +x jq
+                echo "[Mod Manager] Install complete, proceeding.."
+            else
+                rm -f ./jq
+                echo "[Mod Manager] Error: jq failed its checksum. Mods are skipped this start."
+            fi
         else
             echo "[Mod Manager] jq already downloaded, adding to PATH.."
-            export PATH="$PATH:$(pwd)"
         fi
+        export PATH="$PATH:$(pwd)"
     else
         echo "[Mod Manager] Dependencies already installed, skipping installation."
     fi
 fi
 
-version="1.2.0-77fe383"
+version="1.3.0"
 
 if [[ "${ENABLE_MODS}" == "1" ]]; then
     echo "[Mod Manager] Daemon detects server mode is 1."
@@ -38,8 +46,32 @@ if [[ "${ENABLE_MODS}" == "1" ]]; then
     # Input string of mod names (comma-separated)
     MOD_NAMES_STRING="${MOD_NAMES}"
 
-    # Convert the comma-separated string into an array
-    IFS=',' read -r -a mods <<< "$MOD_NAMES_STRING"
+    # Convert the comma-separated string into an array, keeping only valid mod names
+    IFS=',' read -r -a requested <<< "$MOD_NAMES_STRING"
+    mods=()
+    for mod in "${requested[@]}"; do
+        mod="${mod//[[:space:]]/}"
+        if [[ -z "$mod" ]]; then
+            continue
+        elif [[ "$mod" =~ ^[A-Za-z0-9_-]{1,100}$ ]]; then
+            mods+=("$mod")
+        else
+            echo "[Mod Manager] Skipping \"$mod\": not a valid mod name."
+        fi
+    done
+
+    # The Factorio version the server runs (major.minor), so only releases built for it are downloaded
+    factorio_version=$(./bin/x64/factorio --version 2>/dev/null | grep -oE '^Version: [0-9]+\.[0-9]+' | grep -oE '[0-9]+\.[0-9]+$')
+    if [ -z "$factorio_version" ]; then
+        echo "[Mod Manager] Warning: could not read the Factorio version; using each mod's newest release."
+    else
+        echo "[Mod Manager] Server runs Factorio $factorio_version."
+    fi
+
+    if ! command -v jq &>/dev/null; then
+        echo "[Mod Manager] Error: jq is not available, so mods can't be checked. Skipping mods this start."
+        mods=()
+    fi
 
     # Function to check if a mod is already installed
     is_mod_installed() {
@@ -83,7 +115,7 @@ if [[ "${ENABLE_MODS}" == "1" ]]; then
             # Use jq to add the mod to the list
             if command -v jq &>/dev/null; then
                 # Use jq to add the mod entry
-                jq ".mods += [{\"name\": \"$mod_name\", \"enabled\": true}]" "$mod_list_file" > "$mod_list_file.tmp" && mv "$mod_list_file.tmp" "$mod_list_file"
+                jq --arg name "$mod_name" '.mods += [{"name": $name, "enabled": true}]' "$mod_list_file" > "$mod_list_file.tmp" && mv "$mod_list_file.tmp" "$mod_list_file"
             else
                 # Fallback to sed if jq is not available
                 # Ensure the JSON structure is valid
@@ -110,7 +142,7 @@ if [[ "${ENABLE_MODS}" == "1" ]]; then
 
             # Use jq to remove the mod entry
             if command -v jq &>/dev/null; then
-                jq "del(.mods[] | select(.name == \"$mod_name\"))" "$mod_list_file" > "$mod_list_file.tmp" && mv "$mod_list_file.tmp" "$mod_list_file"
+                jq --arg name "$mod_name" 'del(.mods[] | select(.name == $name))' "$mod_list_file" > "$mod_list_file.tmp" && mv "$mod_list_file.tmp" "$mod_list_file"
             else
                 # Fallback to sed if jq is not available
                 sed -i "/\"name\": \"$mod_name\"/d" "$mod_list_file"
@@ -167,18 +199,21 @@ if [[ "${ENABLE_MODS}" == "1" ]]; then
         echo "[Mod Manager] Fetching latest version for $mod_name..."
 
         # Fetch the mod details from the API
-        response=$(curl -s "https://mods.factorio.com/api/mods/$mod_name")
-
-        # Use jq to parse the JSON response
-        if ! command -v jq &>/dev/null; then
-            echo "[Mod Manager] Error: jq is not installed. Please install jq to continue."
+        if ! response=$(curl -sSf "https://mods.factorio.com/api/mods/$mod_name"); then
+            echo "[Mod Manager] The Mod Portal has no mod called $mod_name, or couldn't be reached. Skipping."
             return 1
         fi
 
-        # Extract the latest release's download_url, released_at, and version
-        latest_url=$(echo "$response" | jq -r '.releases[-1].download_url')
-        latest_date=$(echo "$response" | jq -r '.releases[-1].released_at')
-        latest_version=$(echo "$response" | jq -r '.releases[-1].version')
+        # The newest release built for this server's Factorio version
+        release=$(echo "$response" | jq -c --arg fv "$factorio_version" '[.releases[]? | select($fv == "" or .info_json.factorio_version == $fv)] | last // empty')
+        if [ -z "$release" ]; then
+            echo "[Mod Manager] $mod_name has no release for Factorio $factorio_version. Skipping."
+            return 1
+        fi
+        latest_url=$(echo "$release" | jq -r '.download_url // empty')
+        latest_date=$(echo "$release" | jq -r '.released_at // empty')
+        latest_version=$(echo "$release" | jq -r '.version // empty')
+        latest_sha1=$(echo "$release" | jq -r '.sha1 // empty')
 
         echo "[Mod Manager] Latest URL for $mod_name: $latest_url"
         echo "[Mod Manager] Latest release date for $mod_name: $latest_date"
@@ -198,26 +233,40 @@ if [[ "${ENABLE_MODS}" == "1" ]]; then
             echo "[Mod Manager] Mod $mod_name is not installed."
         fi
 
-        # Compare versions
+        # Compare versions; the release for this Factorio version wins, including a move back to an older one
         if [[ "$installed_version" == "$latest_version" ]]; then
             echo "[Mod Manager] Mod $mod_name is already up to date (version $latest_version). Skipping download."
             return 0
-        elif [[ "$installed_version" < "$latest_version" ]]; then
-            echo "[Mod Manager] New version of $mod_name available: $latest_version (installed: $installed_version). Downloading..."
-        else
-            echo "[Mod Manager] Installed version of $mod_name ($installed_version) is newer than the latest available ($latest_version). Skipping download."
-            return 0
         fi
+        echo "[Mod Manager] Installing $mod_name $latest_version (installed: ${installed_version:-none})..."
 
-        # Construct the full download URL
-        full_url="https://mods.factorio.com$latest_url?username=$username&token=$token"
+        if [[ ! "$latest_url" =~ ^/download/[A-Za-z0-9_./-]+$ ]] || [[ ! "$latest_sha1" =~ ^[a-f0-9]{40}$ ]]; then
+            echo "[Mod Manager] The Mod Portal gave an unexpected release for $mod_name. Skipping."
+            return 1
+        fi
 
         # Generate a unique file name for the downloaded archive
         file_name="${mod_name}_${latest_version}.zip"
 
-        cd "$DOWNLOAD_DIR"
+        mkdir -p "$DOWNLOAD_DIR"
+        cd "$DOWNLOAD_DIR" || return 1
 
-        # Delete the old version of the mod (if it exists)
+        echo "[Mod Manager] Downloading $file_name..."
+        # The account goes in the query string, as the Mod Portal requires, and is never printed
+        if ! curl -sSfL -G -o "$file_name" --data-urlencode "username=$username" --data-urlencode "token=$token" "https://mods.factorio.com$latest_url"; then
+            echo "[Mod Manager] Download of $mod_name failed. Check the factorio.com username and token. Skipping."
+            rm -f "$file_name"
+            cd - > /dev/null
+            return 1
+        fi
+        if ! echo "$latest_sha1  $file_name" | sha1sum -c --status; then
+            echo "[Mod Manager] $file_name failed its checksum. Deleted it and skipped $mod_name."
+            rm -f "$file_name"
+            cd - > /dev/null
+            return 1
+        fi
+
+        # Delete the old version of the mod (if it exists), now that the new one has downloaded and checked out
         if [ -n "$installed_version" ]; then
             old_mod_folder="${mod_name}_${installed_version}"
             if [ -d "$old_mod_folder" ]; then
@@ -225,9 +274,6 @@ if [[ "${ENABLE_MODS}" == "1" ]]; then
                 rm -rf "$old_mod_folder"
             fi
         fi
-
-        echo "[Mod Manager] Downloading $file_name..."
-        curl -k -L -o "$file_name" "$full_url"
 
         # Extract the mod archive to the correct directory
         echo "[Mod Manager] Extracting $file_name to $DOWNLOAD_DIR..."
@@ -244,7 +290,7 @@ if [[ "${ENABLE_MODS}" == "1" ]]; then
         rm "$file_name"
 
         # Rename the extracted directory to match the expected format
-        extracted_dir=$(find . -type d -name "${mod_name}_*" -print -quit)
+        extracted_dir=$(find . -maxdepth 1 -type d -name "${mod_name}_*" -printf '%f\n' -quit)
         if [ -n "$extracted_dir" ]; then
             expected_dir="${mod_name}_${latest_version}"
             if [ "$extracted_dir" != "$expected_dir" ]; then
@@ -276,12 +322,12 @@ if [[ "${ENABLE_MODS}" == "1" ]]; then
     if [[ "${ENABLE_MODS_DEBUG}" == "1" ]]; then
         # Debug Function
         echo "[Mod Manager - Debug] Username var: $username"
-        echo "[Mod Manager - Debug] Token var: $token"
+        echo "[Mod Manager - Debug] Token var: ${token:+(set, hidden)}"
         echo "[Mod Manager - Debug] DOWNLOAD_DIR var: $DOWNLOAD_DIR"
         echo "[Mod Manager - Debug] MOD_NAMES_STRING var: $MOD_NAMES_STRING"
         echo "[Mod Manager - Debug] API Response for $mod_name: $response"
         echo "[Mod Manager - Debug] Latest URL for $mod_name: $latest_url"
-        echo "[Mod Manager - Debug] Full URL: $full_url"
+        echo "[Mod Manager - Debug] Download URL: https://mods.factorio.com$latest_url (account hidden)"
     else
         echo "[Mod Manager - Debug] Debug disabled, skipping.."
     fi
